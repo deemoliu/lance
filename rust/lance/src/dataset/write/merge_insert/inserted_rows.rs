@@ -2,6 +2,19 @@
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
 //! Key existence tracking for merge insert conflict detection.
+//!
+//! When two concurrent transactions both insert rows with overlapping primary keys,
+//! Lance needs to detect the conflict at commit time. This module provides a
+//! space-efficient way to track which keys were inserted by a transaction:
+//!
+//! 1. Each inserted row's primary key is hashed and added to a KeyExistenceFilterBuilder
+//! 2. The builder wraps an SBBF (Split Block Bloom Filter) from lance-core
+//! 3. At commit time, two transactions' filters are compared via might_intersect()
+//!    - If the bitwise AND of the two SBBFs is all zeros → definitely no overlap → safe
+//!    - If any bit overlaps → maybe conflict → trigger expensive exact check
+//!
+//! For small row counts, an exact HashSet<u64> is used instead of a bloom filter.
+//! The choice between ExactSet and Bloom is made by the caller (merge_insert logic).
 
 use std::collections::HashSet;
 use std::collections::hash_map::DefaultHasher;
@@ -18,23 +31,29 @@ use lance_core::deepsize::DeepSizeOf;
 use lance_core::utils::bloomfilter::sbbf::{Sbbf, SbbfBuilder};
 use lance_table::format::pb;
 
-// Default bloom filter config: 8192 items @ 0.00057 fpp -> 16KiB filter
+// Default bloom filter sizing: 8192 expected items at 0.057% FPP → ~16 KiB filter.
+// These must match across all transactions for might_intersect() to work correctly.
 pub const BLOOM_FILTER_DEFAULT_NUMBER_OF_ITEMS: u64 = 8192;
 pub const BLOOM_FILTER_DEFAULT_PROBABILITY: f64 = 0.00057;
 
-/// Key value for conflict detection.
+/// Represents a primary key value extracted from a row for conflict detection.
+/// Supports scalar types (String, Int64, UInt64, Binary) and composite keys
+/// (List, Struct, Composite for multi-column primary keys).
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum KeyValue {
     String(String),
     Int64(i64),
     UInt64(u64),
     Binary(Vec<u8>),
-    List(Vec<Self>),
-    Struct(Vec<Self>),
-    Composite(Vec<Self>),
+    List(Vec<Self>),      // list-typed primary key column
+    Struct(Vec<Self>),    // struct-typed primary key column
+    Composite(Vec<Self>), // multi-column primary key (one entry per column)
 }
 
 impl KeyValue {
+    /// Serialize a KeyValue to bytes for hashing.
+    /// Composite types append a zero separator between elements to avoid
+    /// ambiguity (e.g., ["ab", "c"] vs ["a", "bc"]).
     pub fn to_bytes(&self) -> Vec<u8> {
         match self {
             Self::String(s) => s.as_bytes().to_vec(),
@@ -52,6 +71,10 @@ impl KeyValue {
         }
     }
 
+    /// Hash the key value to a u64 using the standard library's DefaultHasher.
+    /// Note: this uses a DIFFERENT hash than the SBBF's xxHash64 — the SBBF
+    /// hashes the raw bytes internally via its own insert()/check() methods.
+    /// This hash is only used for the ExactSet variant of FilterType.
     pub fn hash_value(&self) -> u64 {
         let mut hasher = DefaultHasher::new();
         self.to_bytes().hash(&mut hasher);
@@ -59,12 +82,17 @@ impl KeyValue {
     }
 }
 
-/// Builder for KeyExistenceFilter using Split Block Bloom Filter.
+/// Incrementally builds a bloom filter from inserted primary keys.
+///
+/// Unlike the scalar index bloom filter (which builds per-zone from complete batches),
+/// this builder supports streaming inserts — keys are added one at a time as rows
+/// are written, and the SBBF is mutated in place. This is the reason the conflict
+/// detection path MUST use bloom filters (not XOR/binary fuse, which are immutable).
 #[derive(Debug, Clone)]
 pub struct KeyExistenceFilterBuilder {
-    sbbf: Sbbf,
-    field_ids: Vec<i32>,
-    item_count: usize,
+    sbbf: Sbbf,            // the mutable bloom filter accumulating inserted keys
+    field_ids: Vec<i32>,   // field IDs of the primary key columns
+    item_count: usize,     // number of keys inserted so far
 }
 
 impl KeyExistenceFilterBuilder {
@@ -91,6 +119,9 @@ impl KeyExistenceFilterBuilder {
         self.sbbf.check(&key.to_bytes()[..])
     }
 
+    /// Check if two builders' bloom filters might share any keys.
+    /// Uses Sbbf::might_intersect() which ANDs the two bitsets — if any bit
+    /// overlaps, the transactions might have conflicting primary keys.
     pub fn might_intersect(&self, other: &Self) -> Result<bool> {
         self.sbbf
             .might_intersect(&other.sbbf)
@@ -142,24 +173,28 @@ impl From<&KeyExistenceFilterBuilder> for pb::transaction::KeyExistenceFilter {
     }
 }
 
-/// Filter type for key existence data.
+/// The two variants of key existence tracking.
+/// ExactSet is used for small row counts (no false positives, but O(n) memory).
+/// Bloom is used for large row counts (compact, but has false positives ~0.057%).
 #[derive(Debug, Clone, DeepSizeOf, PartialEq)]
 pub enum FilterType {
+    /// Exact set of key hashes — no false positives, used for small batches
     ExactSet(HashSet<u64>),
+    /// Bloom filter — compact probabilistic filter for large batches
     Bloom {
-        bitmap: Vec<u8>,
-        num_bits: u32,
-        number_of_items: u64,
-        probability: f64,
+        bitmap: Vec<u8>,       // serialized SBBF bitset
+        num_bits: u32,         // total bits in the bitmap
+        number_of_items: u64,  // expected items (must match across transactions)
+        probability: f64,      // target FPP (must match across transactions)
     },
 }
 
-/// Tracks keys of inserted rows for conflict detection.
-/// Only created when ON columns match the schema's unenforced primary key.
+/// Finalized filter for conflict detection, stored in the transaction's protobuf.
+/// Contains the primary key column field IDs and the filter data (ExactSet or Bloom).
 #[derive(Debug, Clone, DeepSizeOf, PartialEq)]
 pub struct KeyExistenceFilter {
-    pub field_ids: Vec<i32>,
-    pub filter: FilterType,
+    pub field_ids: Vec<i32>,  // which columns form the primary key
+    pub filter: FilterType,   // the actual filter data
 }
 
 impl KeyExistenceFilter {
@@ -167,8 +202,11 @@ impl KeyExistenceFilter {
         bloom.build()
     }
 
-    /// Check if two filters intersect. Returns (has_intersection, might_be_false_positive).
-    /// Errors if bloom filter configs don't match.
+    /// Compare two filters for potential key overlap.
+    /// Returns (has_intersection, might_be_false_positive):
+    ///   - ExactSet vs ExactSet: exact comparison, no false positives
+    ///   - Bloom vs Bloom: bitwise AND of the two SBBFs (probabilistic)
+    ///   - Mixed types: conservatively assume intersection (can't compare hashing schemes)
     pub fn intersects(&self, other: &Self) -> Result<(bool, bool)> {
         match (&self.filter, &other.filter) {
             (FilterType::ExactSet(a), FilterType::ExactSet(b)) => {

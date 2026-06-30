@@ -73,7 +73,11 @@ impl Error for SbbfError {
 
 pub type Result<T> = std::result::Result<T, SbbfError>;
 
-/// Salt as defined in the Parquet spec
+/// Eight 32-bit salt constants from the Parquet SBBF spec.
+/// Each salt is multiplied with the lower 32 bits of the hash to derive
+/// one bit position per word (8 words × 1 bit = 8 bits set per insert).
+/// The values are chosen to spread bits uniformly across the 32 positions
+/// in each word, minimizing correlation between the 8 derived positions.
 const SALT: [u32; 8] = [
     0x47b6137b_u32,
     0x44974d91_u32,
@@ -85,23 +89,37 @@ const SALT: [u32; 8] = [
     0x5c6bfb31_u32,
 ];
 
-/// Each block is 256 bits, broken up into eight contiguous "words", each consisting of 32 bits.
-/// Each word is thought of as an array of bits; each bit is either "set" or "not set".
+/// A 256-bit block: the fundamental unit of the SBBF.
+///
+/// Each block contains 8 × 32-bit words = 256 bits = 32 bytes, which fits
+/// within a single CPU cache line (64 bytes). This is the key insight of
+/// the "Split Block" design: all bit checks for a single element happen
+/// within ONE block, guaranteeing at most 1 cache miss per lookup.
+///
+/// When inserting, each element sets exactly 8 bits (one per word).
+/// When checking, we verify all 8 of those bits are set.
 #[derive(Debug, Copy, Clone)]
 struct Block([u32; 8]);
 
 impl Block {
     const ZERO: Self = Self([0; 8]);
 
-    /// Takes as its argument a single unsigned 32-bit integer and returns a block in which each
-    /// word has exactly one bit set.
+    /// Derive a bitmask from a 32-bit hash value.
+    ///
+    /// For each of the 8 words, computes one bit position (0..31) by:
+    ///   1. Multiply the hash by the word's SALT constant (wrapping arithmetic)
+    ///   2. Right-shift by 27 to extract the top 5 bits → a value in [0, 31]
+    ///   3. Set that single bit in the word: `1 << position`
+    ///
+    /// The result is a Block where each word has exactly one bit set.
+    /// This is used by both insert() (OR the mask into the block) and
+    /// check() (verify all mask bits are present in the block).
     fn mask(x: u32) -> Self {
         let mut result = [0_u32; 8];
         for i in 0..8 {
-            // wrapping instead of checking for overflow
-            let y = x.wrapping_mul(SALT[i]);
-            let y = y >> 27;
-            result[i] = 1 << y;
+            let y = x.wrapping_mul(SALT[i]); // multiply hash by this word's salt
+            let y = y >> 27;                 // extract top 5 bits → bit position 0..31
+            result[i] = 1 << y;              // set exactly that one bit
         }
         Self(result)
     }
@@ -131,23 +149,26 @@ impl Block {
         self
     }
 
-    /// Setting every bit in the block that was also set in the result from mask
+    /// Insert a value's hash into this block by OR-ing the derived mask.
+    /// After this, block[i] has the mask bit set for each word i.
     fn insert(&mut self, hash: u32) {
-        let mask = Self::mask(hash);
+        let mask = Self::mask(hash);  // derive 8 bit positions from the hash
         for i in 0..8 {
-            self[i] |= mask[i];
+            self[i] |= mask[i];       // set each bit (OR preserves previously set bits)
         }
     }
 
-    /// Returns true when every bit that is set in the result of mask is also set in the block.
+    /// Check whether a value's hash bits are ALL present in this block.
+    /// Returns true if the value was probably inserted (may be a false positive).
+    /// Returns false if the value was definitely never inserted (no false negatives).
     fn check(&self, hash: u32) -> bool {
-        let mask = Self::mask(hash);
+        let mask = Self::mask(hash);  // derive the same 8 bit positions
         for i in 0..8 {
-            if self[i] & mask[i] == 0 {
-                return false;
+            if self[i] & mask[i] == 0 {  // if ANY expected bit is missing...
+                return false;             // ...the value was never inserted
             }
         }
-        true
+        true  // all 8 bits present → probably inserted (or a collision)
     }
 }
 
@@ -167,81 +188,98 @@ impl std::ops::IndexMut<usize> for Block {
     }
 }
 
-// This implements the false positive probability in Putze et al.'s "Cache-, hash-and
-// space-efficient bloom filters", equation 3.
+/// Compute the theoretical false positive probability for an SBBF.
+///
+/// Uses Putze et al.'s "Cache-, hash-and space-efficient bloom filters"
+/// (equation 3). The math models each block as 8 independent 32-bit words.
+/// The probability that a random non-member passes all 8 word checks is
+/// computed via a Poisson approximation of the number of elements per block.
+///
+/// Arguments:
+///   ndv:             number of distinct values inserted
+///   log_space_bytes: log2 of the filter size in bytes (e.g., 10 → 1024 bytes)
+///
+/// Returns a probability in [0.0, 1.0].
 #[inline]
 fn false_positive_probability(ndv: u64, log_space_bytes: u8) -> f64 {
-    const WORD_BITS: f64 = 32.0;
-    const BUCKET_WORDS: f64 = 8.0;
-    let bytes = (1u64 << log_space_bytes) as f64;
-    let ndv = ndv as f64;
+    const WORD_BITS: f64 = 32.0;    // bits per word in a block
+    const BUCKET_WORDS: f64 = 8.0;  // words per block (= 8 lanes)
+    let bytes = (1u64 << log_space_bytes) as f64; // total filter size in bytes
+    let ndv = ndv as f64;                          // number of distinct values
     if ndv == 0.0 {
-        return 0.0;
+        return 0.0;  // empty filter has no false positives
     }
-    // This short-cuts a slowly-converging sum for very dense filters
+    // Dense filter short-circuit: if >2 elements per bit on average, FPP ≈ 1
     if ndv / (bytes * u8::BITS as f64) > 2.0 {
         return 1.0;
     }
     let mut result: f64 = 0.0;
-    // lam is the usual parameter to the Poisson's PMF. Following the notation in the paper,
-    // lam is B/c, where B is the number of bits in a bucket and c is the number of bits per
-    // distinct value
+    // λ (lambda) = expected elements per block, the Poisson rate parameter.
+    // B/c where B = bits per bucket (256) and c = bits per distinct value
     let lam = BUCKET_WORDS * WORD_BITS / ((bytes * u8::BITS as f64) / ndv);
-    // Some of the calculations are done in log-space to increase numerical stability
-    let loglam = lam.ln();
+    let loglam = lam.ln(); // log-space for numerical stability
 
-    // 750 iterations are sufficient to cause the sum to converge in all of the tests. In
-    // other words, setting the iterations higher than 750 will give the same result as
-    // leaving it at 750.
+    // 750 iterations are sufficient for convergence in all tested configurations.
     const ITERS: i32 = 750;
-    // We start with the highest value of i, since the values we're adding to result are
-    // mostly smaller at high i, and this increases accuracy to sum from the smallest
-    // values up.
+    // Sum from highest i downward: smaller terms first improves float accuracy.
     for i in (0..ITERS).rev() {
-        // The PMF of the Poisson distribution is lam^i * exp(-lam) / i!. In logspace, using
-        // lgamma for the log of the factorial function:
+        // Poisson PMF in log-space: log(λ^i * e^(-λ) / i!) = i*log(λ) - λ - log(i!)
         let logp = i as f64 * loglam - lam - lgamma((i + 1).into());
-        // The f_inner part of the equation in the paper is the probability of a single
-        // collision in the bucket. Since there are kBucketWords non-overlapping lanes in each
-        // bucket, the log of this probability is:
+        // Probability that a random non-member collides in ALL 8 lanes of a block
+        // containing exactly i elements. Each lane has (1 - 1/32)^i chance of
+        // NOT having the checked bit set; the collision requires all 8 lanes set.
         let logfinner = BUCKET_WORDS * (1.0 - (1.0 - 1.0 / WORD_BITS).powi(i)).ln();
-        // Here we are forced out of log-space calculations
+        // Accumulate: P(collision | i elements) × P(i elements in this block)
         result += (logp + logfinner).exp();
     }
-    result.min(1.0)
+    result.min(1.0) // clamp to valid probability range
 }
 
-/// Minimum and maximum filter sizes
-const BITSET_LOG2_MIN_BYTES: u8 = 5; // 32B (1 Block)
-const BITSET_LOG2_MAX_BYTES: u8 = 27; // 128MiB
+/// Minimum filter size: 2^5 = 32 bytes = 1 Block (256 bits)
+const BITSET_LOG2_MIN_BYTES: u8 = 5;
+/// Maximum filter size: 2^27 = 128 MiB
+const BITSET_LOG2_MAX_BYTES: u8 = 27;
 
+/// Binary search for the smallest power-of-2 filter size (in bytes) whose
+/// theoretical FPP is at or below the target `fpp` for `ndv` distinct values.
 #[inline]
 fn min_log2_bytes(ndv: u64, fpp: f64) -> u8 {
-    let mut low = 0;
-    let mut high = 64;
+    let mut low = 0;     // lower bound (too small, FPP too high)
+    let mut high = 64;   // upper bound (large enough, FPP acceptable)
     while high > low + 1 {
         let mid = (high + low) / 2;
-        let candidate = false_positive_probability(ndv, mid);
+        let candidate = false_positive_probability(ndv, mid); // FPP at this size
         if candidate <= fpp {
-            high = mid;
+            high = mid;  // this size is sufficient, try smaller
         } else {
-            low = mid;
+            low = mid;   // this size is too small, need bigger
         }
     }
-    high
+    high // smallest log2(bytes) where FPP ≤ target
 }
 
-/// A Split Block Bloom Filter (SBBF) implementation
+/// A Split Block Bloom Filter (SBBF).
 ///
-/// This is a high-performance bloom filter optimized for SIMD operations,
-/// compatible with the Parquet specification.
+/// The filter is an array of 256-bit Blocks. To insert or check a value:
+///   1. Hash the value to a 64-bit integer via xxHash64 (seed=0).
+///   2. Use the upper 32 bits to select which Block.
+///   3. Use the lower 32 bits (multiplied by 8 SALTs) to set/check 8 bits
+///      within that Block — one bit per 32-bit word.
+///
+/// This guarantees exactly 1 cache-line access per operation (each Block
+/// is 32 bytes, fitting within a 64-byte cache line), making SBBF
+/// significantly faster than classic Bloom filters on modern CPUs.
+///
+/// Compatible with the Apache Parquet SBBF specification.
 #[derive(Debug, Clone)]
 pub struct Sbbf {
-    blocks: Vec<Block>,
+    blocks: Vec<Block>, // the filter's bit storage, one Block = 256 bits
 }
 
 impl Sbbf {
-    /// Create a new SBBF from raw bitset data
+    /// Deserialize an SBBF from raw bitset bytes.
+    /// The input must be a multiple of 32 bytes (one Block = 32 bytes).
+    /// Each 32-byte chunk is interpreted as 8 little-endian u32 words.
     pub fn new(bitset: &[u8]) -> Result<Self> {
         if !bitset.len().is_multiple_of(32) {
             return Err(SbbfError::InvalidData {
@@ -266,17 +304,18 @@ impl Sbbf {
         Ok(Self { blocks: data })
     }
 
-    /// Create a new empty SBBF with the given number of bytes
-    /// The actual size will be adjusted to the next power of two within bounds
+    /// Create an empty SBBF with 2^log2_num_bytes bytes of storage.
+    /// The size is clamped to [32 bytes, 128 MiB] (1 Block to 4M Blocks).
     pub fn with_log2_num_bytes(log2_num_bytes: u8) -> Self {
         let num_bytes =
             1_usize << log2_num_bytes.clamp(BITSET_LOG2_MIN_BYTES, BITSET_LOG2_MAX_BYTES);
-        let bitset = vec![0_u8; num_bytes];
-        // unwrap is safe because we know the size is valid
-        Self::new(&bitset).unwrap()
+        let bitset = vec![0_u8; num_bytes]; // all bits start at 0 (empty filter)
+        Self::new(&bitset).unwrap()         // safe: size is always a valid multiple of 32
     }
 
-    /// Create a new SBBF with given number of distinct values and false positive probability
+    /// Create an empty SBBF auto-sized for `ndv` distinct values at false positive
+    /// probability `fpp`. Internally binary-searches for the smallest power-of-2
+    /// byte count that achieves the target FPP.
     pub fn with_ndv_fpp(ndv: u64, fpp: f64) -> Result<Self> {
         if !(0.0..1.0).contains(&fpp) {
             return Err(SbbfError::InvalidFpp { fpp });
@@ -285,34 +324,42 @@ impl Sbbf {
         Ok(Self::with_log2_num_bytes(log2_num_bytes))
     }
 
-    /// Get the hash-to-block-index for a given hash
+    /// Map a 64-bit hash to a block index.
+    ///
+    /// Uses the upper 32 bits of the hash multiplied by the number of blocks,
+    /// then right-shifted by 32. This is a fast modulo alternative that avoids
+    /// the division instruction: effectively `(hash_upper * num_blocks) / 2^32`,
+    /// which maps uniformly to [0, num_blocks).
     #[inline]
     fn hash_to_block_index(&self, hash: u64) -> usize {
         (((hash >> 32).saturating_mul(self.blocks.len() as u64)) >> 32) as usize
     }
 
-    /// Insert an AsBytes value into the filter
+    /// Insert a value into the filter. The value is first hashed via xxHash64,
+    /// then the hash selects a block (upper bits) and sets 8 bits (lower bits).
     pub fn insert<T: AsBytes + ?Sized>(&mut self, value: &T) {
         self.insert_hash(hash_as_bytes(value));
     }
 
-    /// Insert a hash into the filter
+    /// Insert a pre-computed 64-bit hash into the filter.
     pub fn insert_hash(&mut self, hash: u64) {
-        let block_index = self.hash_to_block_index(hash);
-        self.blocks[block_index].insert(hash as u32)
+        let block_index = self.hash_to_block_index(hash); // upper 32 bits → block
+        self.blocks[block_index].insert(hash as u32)       // lower 32 bits → 8 bit positions
     }
 
-    /// Check if an AsBytes value is probably present or definitely absent in the filter
+    /// Check if a value is probably present or definitely absent.
+    /// Returns true for members and (rarely) for non-members (false positive).
+    /// Returns false only for values that were definitely never inserted.
     pub fn check<T: AsBytes + ?Sized>(&self, value: &T) -> bool {
         self.check_hash(hash_as_bytes(value))
     }
 
-    /// Check if a hash is in the filter. May return
-    /// true for values that were never inserted ("false positive")
+    /// Check if a pre-computed 64-bit hash is in the filter.
+    /// May return true for values that were never inserted ("false positive")
     /// but will always return false if a hash has not been inserted.
     pub fn check_hash(&self, hash: u64) -> bool {
-        let block_index = self.hash_to_block_index(hash);
-        self.blocks[block_index].check(hash as u32)
+        let block_index = self.hash_to_block_index(hash); // same block selection as insert
+        self.blocks[block_index].check(hash as u32)        // check all 8 bits are set
     }
 
     /// Write the bitset in serialized form to the writer
@@ -349,12 +396,16 @@ impl Sbbf {
         self.blocks.capacity() * std::mem::size_of::<Block>()
     }
 
-    /// Check if this filter might intersect with another filter.
-    /// Returns true if there's at least one bit position where both filters have a 1.
-    /// This is a fast check that may return false positives but never false negatives.
+    /// Check if this filter might share any elements with another filter.
     ///
-    /// Returns an error if the filters have different sizes, as bloom filters with
-    /// different configurations cannot be reliably compared.
+    /// Performs a bitwise AND across all blocks. If ANY bit is set in both
+    /// filters, the sets might overlap. If no bit overlaps, they definitely
+    /// don't share elements.
+    ///
+    /// Used by Lance's conflict detection to check if two transactions might
+    /// have inserted the same primary keys without comparing individual keys.
+    ///
+    /// Both filters must have the same number of blocks (same configuration).
     pub fn might_intersect(&self, other: &Self) -> Result<bool> {
         if self.blocks.len() != other.blocks.len() {
             return Err(SbbfError::InvalidData {
@@ -414,9 +465,14 @@ impl Sbbf {
     }
 }
 
-// Per spec we use xxHash with seed=0
+// xxHash64 with seed=0, as specified by the Parquet SBBF spec.
+// All values are converted to bytes via the AsBytes trait before hashing,
+// ensuring consistent hashing across different data types.
 const SEED: u64 = 0;
 
+/// Hash any AsBytes value to a u64 using xxHash64 with the Parquet-specified seed.
+/// This is the entry point for converting arbitrary typed values (i32, str, etc.)
+/// into the 64-bit hashes that the SBBF operates on.
 #[inline]
 fn hash_as_bytes<A: AsBytes + ?Sized>(value: &A) -> u64 {
     XxHash64::oneshot(SEED, value.as_bytes().as_ref())

@@ -1,9 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! BloomFilterGuardExec - Guards child execution with bloom filter check.
+//! BloomFilterGuardExec — Guards child execution with a bloom filter check.
 //!
-//! Used in point lookup queries to skip generations that definitely don't contain the key.
+//! Used in MemWAL (Write-Ahead Log) point lookup queries to skip LSM-tree
+//! generations that definitely don't contain the searched primary key.
+//!
+//! In Lance's LSM-tree architecture, data is organized into generations
+//! (newest to oldest). A point lookup (e.g., "find row with id=42") would
+//! normally scan every generation top-to-bottom. This operator wraps each
+//! generation's scan with a bloom filter check:
+//!
+//!   - If sbbf.check_hash(pk_hash) returns FALSE → the key is definitely NOT
+//!     in this generation → return empty without executing the child scan
+//!   - If it returns TRUE → the key MIGHT be here → execute the child normally
+//!
+//! This saves I/O by skipping generations that can't possibly contain the key.
+//! False positives cause unnecessary scans but never incorrect results.
 
 use std::any::Any;
 use std::fmt;
@@ -23,43 +36,39 @@ use datafusion::physical_plan::{
 use futures::Stream;
 use lance_core::utils::bloomfilter::sbbf::Sbbf;
 
-/// Guards a child execution node with a bloom filter check.
+/// A DataFusion ExecutionPlan node that conditionally executes its child
+/// based on a bloom filter membership check.
 ///
-/// Given a primary key hash, checks the bloom filter before executing the child.
-/// If the bloom filter returns negative (key definitely not present), returns
-/// empty without executing the child. If the bloom filter returns positive
-/// (key may be present), executes the child normally.
+/// The core logic is in execute():
+///   if !bloom_filter.check_hash(pk_hash) {
+///       return EmptyStream;  // key definitely not here, skip child
+///   }
+///   return child.execute();  // key might be here, scan normally
 ///
-/// # Use Case
-///
-/// For point lookup in LSM tree:
-/// - Check bloom filter of each generation before scanning
-/// - Skip generations that definitely don't contain the key
-/// - Reduces I/O by avoiding unnecessary scans
-///
-/// # Example
+/// This is inserted into the query plan between CoalesceFirstExec and
+/// each generation's scan, forming a guard chain:
 ///
 /// ```text
-/// CoalesceFirstExec
-///   BloomFilterGuardExec: gen3, pk_hash=12345
-///     GlobalLimitExec: limit=1 (gen3)
-///   BloomFilterGuardExec: gen2, pk_hash=12345
-///     GlobalLimitExec: limit=1 (gen2)
-///   GlobalLimitExec: limit=1 (base_table)
+/// CoalesceFirstExec (return first hit, newest generation wins)
+///   BloomFilterGuardExec: gen3
+///     scan gen3
+///   BloomFilterGuardExec: gen2
+///     scan gen2
+///   scan base_table (no guard, always checked)
 /// ```
 #[derive(Debug)]
 pub struct BloomFilterGuardExec {
-    /// Child execution plan to conditionally execute.
+    /// Child execution plan — only executed if bloom filter says "maybe present"
     input: Arc<dyn ExecutionPlan>,
-    /// Bloom filter to check.
+    /// The generation's bloom filter containing hashes of all PKs in that generation
     bloom_filter: Arc<Sbbf>,
-    /// Primary key hash to check.
+    /// Hash of the primary key being looked up (pre-computed by the scanner)
     pk_hash: u64,
-    /// Generation number (for display purposes).
+    /// Which generation this guard protects (for EXPLAIN output)
     generation: u64,
-    /// Output schema.
+    /// Output schema (inherited from child)
     schema: SchemaRef,
-    /// Plan properties.
+    /// DataFusion plan properties (partitioning, boundedness, etc.)
     properties: Arc<PlanProperties>,
 }
 
@@ -97,9 +106,11 @@ impl BloomFilterGuardExec {
         }
     }
 
-    /// Check if the key might be in this generation.
+    /// The key decision point: check the bloom filter.
+    /// Returns false = definitely not present (safe to skip).
+    /// Returns true = might be present (must scan).
     pub fn might_contain(&self) -> bool {
-        self.bloom_filter.check_hash(self.pk_hash)
+        self.bloom_filter.check_hash(self.pk_hash) // delegates to SBBF's check_hash
     }
 
     /// Get the generation number.
@@ -167,6 +178,10 @@ impl ExecutionPlan for BloomFilterGuardExec {
         )))
     }
 
+    /// The execute entry point called by DataFusion.
+    /// If the bloom filter says "definitely not here", returns an EmptyStream
+    /// (the child scan is never executed, saving all I/O for this generation).
+    /// Otherwise, delegates to the child's execute().
     fn execute(
         &self,
         partition: usize,
@@ -204,12 +219,15 @@ impl datafusion::physical_plan::RecordBatchStream for EmptyStream {
     }
 }
 
-/// Compute hash for a primary key value.
+/// Compute a deterministic hash for a composite primary key (one or more ScalarValues).
 ///
-/// Must stay byte-for-byte consistent with [`super::compute_pk_hash`]: for each
-/// scalar, hash `is_null` first, then hash the inner value only when not-null.
-/// This includes the typed Option(None) branches — they represent a NULL of a
-/// known type and must hash the same as a row-side NULL of the same column.
+/// The hash must be byte-for-byte consistent with how the bloom filter was
+/// populated at flush time. For each scalar in the key:
+///   1. Hash whether the value is NULL (is_none → true)
+///   2. If not NULL, hash the inner value
+///
+/// This ensures that NULL PK columns hash consistently and that composite
+/// keys (e.g., (user_id, timestamp)) produce a single combined hash.
 pub fn compute_pk_hash_from_scalars(values: &[datafusion::common::ScalarValue]) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};

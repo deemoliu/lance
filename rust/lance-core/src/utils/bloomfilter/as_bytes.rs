@@ -1,15 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Local implementation of AsBytes trait
+//! AsBytes trait: converts typed values to byte slices for hashing.
 //!
-//! This trait provides conversion from primitive types to byte slices,
-//! similar to parquet::data_type::AsBytes but without the external dependency.
+//! The SBBF needs to hash arbitrary typed values (integers, strings, booleans)
+//! into a uniform byte representation before feeding them to xxHash64.
+//! Each type converts to its canonical little-endian byte form so that the
+//! same logical value always produces the same hash regardless of platform.
+//!
+//! Similar to parquet::data_type::AsBytes but without the external dependency.
 
-/// Trait to convert primitive types to byte slices
+/// Trait to convert a typed value into a byte slice suitable for hashing.
+/// All numeric types use little-endian encoding for cross-platform consistency.
 /// Reference: <https://arrow.apache.org/rust/src/parquet/data_type.rs.html>
 pub trait AsBytes {
-    /// Convert the value to a byte slice
+    /// Convert the value to a byte slice for hashing
     fn as_bytes(&self) -> impl AsRef<[u8]>;
 }
 

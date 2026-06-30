@@ -1,11 +1,24 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright The Lance Authors
 
-//! Bloom Filter Index
+//! Bloom Filter Scalar Index
 //!
-//! Bloom Filter is a probabilistic data structure that allows for fast membership testing.
-//! It is a space-efficient data structure that can be used to test whether an element is a member of a set.
-//! It's an inexact filter - they may include false positives that require rechecking.
+//! A zone-based probabilistic index for fast membership testing on scalar columns.
+//! Each zone (~8192 rows) gets its own Split Block Bloom Filter (SBBF) that can
+//! answer "definitely not here" or "maybe here" for equality and IS NULL queries.
+//!
+//! Architecture:
+//!   BloomFilterIndex { zones: [BloomFilterStatistics] }
+//!     └── each zone: { bound (fragment_id, start, length), has_null, Sbbf }
+//!
+//! Persisted as a single `bloomfilter.lance` file with 5 columns:
+//!   fragment_id(U64) | zone_start(U64) | zone_length(U64) | has_null(Bool) | bloom_filter_data(Binary)
+//!
+//! Query flow:
+//!   1. BloomFilterQueryParser converts SQL filter → BloomFilterQuery (Equals/IsIn/IsNull)
+//!   2. BloomFilterIndex::search() checks each zone's SBBF
+//!   3. Zones where SBBF says "definitely not" are skipped
+//!   4. Returns SearchResult::AtMost (superset of actual matches, needs re-check)
 
 use crate::scalar::expression::{BloomFilterQueryParser, ScalarQueryParser};
 use crate::scalar::registry::{
@@ -40,19 +53,26 @@ use roaring::RoaringBitmap;
 
 use super::zoned::{ZoneBound, ZoneProcessor, ZoneTrainer, rebuild_zones, search_zones};
 
+// Index file name on disk — each bloom filter index is stored as this single file
 const BLOOMFILTER_FILENAME: &str = "bloomfilter.lance";
+// Schema metadata keys for persisting filter configuration alongside the data
 const BLOOMFILTER_ITEM_META_KEY: &str = "bloomfilter_item";
 const BLOOMFILTER_PROBABILITY_META_KEY: &str = "bloomfilter_probability";
+// Version tag embedded in CreatedIndex for forward-compatibility checks
 const BLOOMFILTER_INDEX_VERSION: u32 = 0;
 
+/// Per-zone statistics: one SBBF plus null tracking and positional bounds.
+/// Each zone covers a contiguous range of rows within a single fragment.
 #[derive(Debug, Clone)]
 struct BloomFilterStatistics {
-    // Bound of this zone within the fragment. Persisted as three separate columns
-    // (fragment_id, zone_start, zone_length) in the index file.
+    // Position of this zone within the dataset (fragment_id + row offset range).
+    // Persisted as three columns: fragment_id, zone_start, zone_length.
     bound: ZoneBound,
-    // Whether this zone contains any null values
+    // True if any row in this zone has a NULL value in the indexed column.
+    // Used to answer IS NULL queries without touching the SBBF.
     has_null: bool,
-    // The actual bloom filter (SBBF) for efficient querying
+    // The Split Block Bloom Filter containing all non-null values in this zone.
+    // Supports check() for probabilistic membership testing.
     bloom_filter: Sbbf,
 }
 
@@ -71,12 +91,18 @@ impl AsRef<ZoneBound> for BloomFilterStatistics {
     }
 }
 
+/// The bloom filter scalar index: a collection of per-zone SBBFs.
+///
+/// At query time, each zone's SBBF is checked against the query value.
+/// Zones where the SBBF says "definitely not present" are excluded from
+/// the result, avoiding unnecessary column reads. Zones that pass are
+/// returned as SearchResult::AtMost (a superset that needs re-checking).
 #[derive(Debug, Clone)]
 pub struct BloomFilterIndex {
     zones: Vec<BloomFilterStatistics>,
-    // Number of items in the filter
+    // Expected number of items per zone — used to size new SBBFs during update()
     number_of_items: u64,
-    // Probability of false positives, fraction between 0 and 1
+    // Target false positive probability — used to size new SBBFs during update()
     probability: f64,
 }
 
@@ -87,6 +113,9 @@ impl DeepSizeOf for BloomFilterIndex {
 }
 
 impl BloomFilterIndex {
+    /// Load a bloom filter index from persistent storage.
+    /// Reads the `bloomfilter.lance` file, deserializes each zone's SBBF bytes,
+    /// and reconstructs the in-memory BloomFilterIndex.
     async fn load(
         store: Arc<dyn IndexStore>,
         _fri: Option<Arc<FragReuseIndex>>,
@@ -211,6 +240,12 @@ impl BloomFilterIndex {
         })
     }
 
+    /// Check whether a single zone might contain rows matching the query.
+    ///
+    /// For Equals: hash the query value via the same AsBytes→xxHash64 path used
+    /// during insert, then call sbbf.check(). True = maybe present, false = definitely absent.
+    /// For IsNull: just check the zone's has_null flag (no SBBF involvement).
+    /// For IsIn: return true if ANY value in the set might be in the zone.
     fn evaluate_block_against_query(
         &self,
         block: &BloomFilterStatistics,
@@ -405,8 +440,13 @@ impl Index for BloomFilterIndex {
     }
 }
 
+/// ScalarIndex implementation: dispatches queries to search_zones().
 #[async_trait]
 impl ScalarIndex for BloomFilterIndex {
+    /// Execute a query against all zones and return the union of matching row address ranges.
+    /// Delegates to the shared search_zones() helper which iterates over zones,
+    /// calls evaluate_block_against_query() on each, and collects matching ranges
+    /// into a SearchResult::AtMost (probabilistic superset).
     async fn search(
         &self,
         query: &dyn AnyQuery,
@@ -537,9 +577,11 @@ impl BloomFilterIndexBuilderParams {
     }
 }
 
+/// Builder that orchestrates training and serialization of a bloom filter index.
+/// Usage: try_new() → train() with data stream → write_index() to persistent storage.
 pub struct BloomFilterIndexBuilder {
     params: BloomFilterIndexBuilderParams,
-    blocks: Vec<BloomFilterStatistics>,
+    blocks: Vec<BloomFilterStatistics>, // accumulated zones from training
 }
 
 impl BloomFilterIndexBuilder {
@@ -635,11 +677,18 @@ impl BloomFilterIndexBuilder {
     }
 }
 
-/// Index-specific processor that inserts values into the split block Bloom filter.
+/// ZoneProcessor implementation: builds one SBBF per zone during training.
+///
+/// For each zone, the processor:
+///   1. Creates a fresh Sbbf sized for `number_of_items` at `probability`
+///   2. Receives chunks of Arrow arrays via process_chunk()
+///   3. Inserts each non-null value into the SBBF, tracks has_null
+///   4. At zone boundary, finish_zone() emits the completed BloomFilterStatistics
+///   5. reset() prepares a new SBBF for the next zone
 struct BloomFilterProcessor {
     params: BloomFilterIndexBuilderParams,
-    sbbf: Option<Sbbf>,
-    statistics: Option<StatisticsAccumulator>,
+    sbbf: Option<Sbbf>,                        // current zone's filter (None between zones)
+    statistics: Option<StatisticsAccumulator>,  // tracks null counts for has_null
 }
 
 impl BloomFilterProcessor {
@@ -970,6 +1019,14 @@ impl ZoneProcessor for BloomFilterProcessor {
     }
 }
 
+/// The ScalarIndexPlugin that registers "BloomFilter" in the plugin registry.
+/// Ties together training, loading, and query parsing for the bloom filter index.
+///
+/// Lifecycle:
+///   1. new_training_request() validates the column type and parses config params
+///   2. train_index() feeds data through ZoneTrainer → BloomFilterProcessor → write
+///   3. load_index() deserializes from `bloomfilter.lance`
+///   4. new_query_parser() returns a BloomFilterQueryParser for SQL → BloomFilterQuery
 #[derive(Debug, Default)]
 pub struct BloomFilterIndexPlugin;
 

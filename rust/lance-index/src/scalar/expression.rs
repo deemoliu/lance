@@ -617,12 +617,25 @@ fn extract_like_leading_prefix(pattern: &str, escape_char: Option<char>) -> Opti
     Some((prefix, needs_refine))
 }
 
-/// A parser for bloom filter indices that only support equals, is_null, and is_in operations
+/// Converts SQL filter expressions into BloomFilterQuery objects.
+///
+/// Bloom filters only support a subset of SQL operations:
+///   - `col = value`          → BloomFilterQuery::Equals(value)
+///   - `col != value`         → BloomFilterQuery::Equals(value)  (negated by caller)
+///   - `col IN (v1, v2, ...)` → BloomFilterQuery::IsIn([v1, v2, ...])
+///   - `col IS NULL`          → BloomFilterQuery::IsNull()
+///   - `col = true/false`     → BloomFilterQuery::Equals(bool)
+///
+/// Range queries (>, <, BETWEEN), scalar functions, and LIKE are NOT supported
+/// because bloom filters can only test exact membership, not ordering.
+///
+/// The `needs_recheck` flag is always true for bloom filters since they return
+/// probabilistic results (SearchResult::AtMost) that must be verified by the scan.
 #[derive(Debug)]
 pub struct BloomFilterQueryParser {
-    index_name: String,
-    index_type: String,
-    needs_recheck: bool,
+    index_name: String,   // name of the index to reference in IndexedExpression
+    index_type: String,   // "BloomFilter" — used to dispatch to the right plugin
+    needs_recheck: bool,  // always true: bloom results are approximate
 }
 
 impl BloomFilterQueryParser {
